@@ -213,9 +213,11 @@ Findings, all reproducible; fixes marked ✅ are in this patch.
 33. ✅ **`discharge` authority leaked across calls/returns** (one global flag): depth is now per frame.
 34. ✅ `binary.rs` used `size_of::<Header>()` (in-memory layout) as the wire header length; now an explicit pinned constant.
 35. ✅ Blanket `allow(unused)` / `allow(dead_code)` removed from `seedc`; the 9 warnings they hid are fixed or explicitly annotated.
-36. ☐ **Still no type checking** (`infer_types` is a no-op) — the largest remaining soundness gap; CP5 item 1.
+36. ✅ **No type checking at all:** `infer_types` returned its input unchanged. Replaced by a working gradual checker (CP5; spec Annex S.7a).
+37. ✅ **`parse_type` produced `Type::Named` for everything**, including `i64` and `string`, so `Type::Primitive` was never produced and every
+    annotation was unchecked (also: lowering's return-type conversion always yielded `Unknown`). Primitive names are now recognised.
 
-Test counts (this branch, CP4): **252** (seedc 31 lib + 14 front-end · seedvm 163 lib + 23 end-to-end · seedc-cli 7 unit + 8 smoke · seeddbg 4 · seedfmt 2), from a baseline of 17
+Test counts (this branch, CP5): **255** (seedc 31 lib + 14 front-end · seedvm 163 lib + 26 end-to-end · seedc-cli 7 unit + 8 smoke · seeddbg 4 · seedfmt 2), from a baseline of 17
 (one of which hung). `protocols/*` previously had **0** tests; `a2a.rs` now has 11 and `mcp.rs` 7.
 
 ---

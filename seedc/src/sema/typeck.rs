@@ -1,453 +1,551 @@
-//! Hindley-Milner type inference for AGENT‑SEED v15.2.
+//! Type checking (CP5).
 //!
-//! Implements Algorithm W (Milner, 1978) with extensions for:
-//!   - Affine types: track usage of capability resources (Affect, POPL 2025)
-//!   - Let-polymorphism: generalise at let bindings
-//!   - Row-based effect inference: accumulate and unify effect rows
-//!   - Gradual typing: `?` (unknown) types are resolved via unification
+//! A deliberately small, *gradual* checker for the subset the back end
+//! supports:
 //!
-//! The inference engine produces a `TypedProgram` where every expression
-//! carries its inferred type and effect signature.
+//!   * concrete types — `Int`, `Float`, `Bool`, `Str`, `Unit` — must agree;
+//!   * `Dyn` is the type of values whose type the language does not track yet
+//!     (results of `perform`, `infer`, `think`, `ask`, `spawn`, unknown
+//!     annotations such as structs); it is compatible with everything, so it
+//!     never causes a false error but also never proves anything;
+//!   * `Never` is the type of `return`/`break`/`continue` and of `loop {}`
+//!     without a `break`; it is compatible with everything;
+//!   * all integer widths collapse to `Int` and both float widths to `Float`
+//!     (width checking is future work); there are **no implicit conversions**.
+//!
+//! The checker reports the first mismatch it finds. It replaces the earlier
+//! dormant unification engine, which nothing called.
 
-use crate::ast;
-use crate::sema::types::*;
-use crate::sema::TypeError;
-use std::collections::{HashMap, HashSet};
+use super::TypeError;
+use crate::ast::*;
+use miette::SourceSpan;
+use std::collections::HashMap;
 
-/// The type inference engine. Dormant: `infer_types` does not call it yet
-/// (Arc42 §8.5, CP5), so its unused parts are allowed explicitly.
-#[allow(dead_code)]
-pub struct Inferencer {
-    /// Current type environment.
-    env: TypeEnv,
-    /// Fresh type variable counter.
-    fresh_counter: usize,
-    /// Substitution accumulated during unification.
-    substitution: HashMap<usize, Ty>,
-    /// Accumulated errors.
-    errors: Vec<TypeError>,
-    /// Affine variable tracking: which type variables are affine.
-    affine_vars: HashSet<usize>,
-    /// Whether we are inside a `discharge` block.
-    inside_discharge: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ty {
+    Unit,
+    Bool,
+    Int,
+    Float,
+    Str,
+    Dyn,
+    Never,
 }
 
-impl Inferencer {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
+impl Ty {
+    fn name(self) -> &'static str {
+        match self {
+            Ty::Unit => "unit",
+            Ty::Bool => "bool",
+            Ty::Int => "integer",
+            Ty::Float => "float",
+            Ty::Str => "string",
+            Ty::Dyn => "dynamic",
+            Ty::Never => "never",
+        }
+    }
+}
+
+fn from_annotation(ty: &Type) -> Ty {
+    match ty {
+        Type::Primitive(p) => match p {
+            PrimitiveType::Bool => Ty::Bool,
+            PrimitiveType::F32 | PrimitiveType::F64 => Ty::Float,
+            PrimitiveType::String => Ty::Str,
+            // `char` literals lower to their code point.
+            _ => Ty::Int,
+        },
+        Type::Tuple(items) if items.is_empty() => Ty::Unit,
+        // Structs, tuples, generics, effects, ...: not tracked yet.
+        _ => Ty::Dyn,
+    }
+}
+
+struct Sig {
+    params: Vec<Ty>,
+    ret: Ty,
+}
+
+struct Checker {
+    sigs: HashMap<String, Sig>,
+    scopes: Vec<HashMap<String, Ty>>,
+    ret: Ty,
+    /// One entry per enclosing loop: the join of its `break` value types.
+    loops: Vec<Option<Ty>>,
+    errors: Vec<TypeError>,
+}
+
+impl Checker {
+    fn new() -> Self {
         Self {
-            env: TypeEnv::new(),
-            fresh_counter: 0,
-            substitution: HashMap::new(),
+            sigs: HashMap::new(),
+            scopes: Vec::new(),
+            ret: Ty::Unit,
+            loops: Vec::new(),
             errors: Vec::new(),
-            affine_vars: HashSet::new(),
-            inside_discharge: false,
         }
     }
 
-    fn fresh_var(&mut self) -> Ty {
-        let v = self.fresh_counter;
-        self.fresh_counter += 1;
-        Ty::Var(v)
+    // ── diagnostics ──
+
+    fn mismatch(&mut self, expected: Ty, found: Ty, span: SourceSpan) {
+        self.errors.push(TypeError::Mismatch {
+            expected: expected.name().into(),
+            found: found.name().into(),
+            span,
+            found_span: None,
+        });
     }
 
-    // ── Substitution & unification ──
-
-    fn apply_subst(&self, ty: &Ty) -> Ty {
-        match ty {
-            Ty::Var(v) => {
-                if let Some(t) = self.substitution.get(v) {
-                    self.apply_subst(t)
-                } else {
-                    ty.clone()
-                }
-            }
-            Ty::Fn(args, ret, eff) => Ty::Fn(
-                args.iter().map(|a| self.apply_subst(a)).collect(),
-                Box::new(self.apply_subst(ret)),
-                eff.clone(),
-            ),
-            Ty::Array(t, n) => Ty::Array(Box::new(self.apply_subst(t)), *n),
-            Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.apply_subst(t)).collect()),
-            Ty::Ref(mutbl, t) => Ty::Ref(*mutbl, Box::new(self.apply_subst(t))),
-            Ty::Affine(t) => Ty::Affine(Box::new(self.apply_subst(t))),
-            Ty::Nominal(n, args) => Ty::Nominal(
-                n.clone(),
-                args.iter().map(|a| self.apply_subst(a)).collect(),
-            ),
-            Ty::Scheme(vars, t) => {
-                let t = self.apply_subst(t);
-                Ty::Scheme(vars.clone(), Box::new(t))
-            }
-            other => other.clone(),
+    fn expect(&mut self, expected: Ty, found: Ty, span: SourceSpan) {
+        let ok = expected == found
+            || matches!(expected, Ty::Dyn | Ty::Never)
+            || matches!(found, Ty::Dyn | Ty::Never);
+        if !ok {
+            self.mismatch(expected, found, span);
         }
     }
 
-    fn unify(&mut self, t1: &Ty, t2: &Ty) -> Result<(), TypeError> {
-        let t1 = self.apply_subst(t1);
-        let t2 = self.apply_subst(t2);
-
-        match (&t1, &t2) {
-            (Ty::Unknown, _) | (_, Ty::Unknown) => Ok(()),
-            (Ty::Var(v), other) if !Self::occurs(*v, other) => {
-                self.substitution.insert(*v, other.clone());
-                Ok(())
+    /// The type of two alternatives (`if`/`else` branches, `match` arms).
+    fn join(&mut self, a: Ty, b: Ty, span: SourceSpan) -> Ty {
+        match (a, b) {
+            (Ty::Never, x) | (x, Ty::Never) => x,
+            (Ty::Dyn, _) | (_, Ty::Dyn) => Ty::Dyn,
+            (x, y) if x == y => x,
+            (x, y) => {
+                self.mismatch(x, y, span);
+                x
             }
-            (other, Ty::Var(v)) if !Self::occurs(*v, other) => {
-                self.substitution.insert(*v, other.clone());
-                Ok(())
-            }
-            (Ty::Prim(a), Ty::Prim(b)) if a == b => Ok(()),
-            (Ty::Fn(args_a, ret_a, _), Ty::Fn(args_b, ret_b, _))
-                if args_a.len() == args_b.len() =>
-            {
-                for (a, b) in args_a.iter().zip(args_b.iter()) {
-                    self.unify(a, b)?;
-                }
-                self.unify(ret_a, ret_b)
-            }
-            (Ty::Array(t_a, n_a), Ty::Array(t_b, n_b)) if n_a == n_b => self.unify(t_a, t_b),
-            (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    self.unify(x, y)?;
-                }
-                Ok(())
-            }
-            (Ty::Ref(ma, ta), Ty::Ref(mb, tb)) if ma == mb => self.unify(ta, tb),
-            (Ty::Nominal(na, args_a), Ty::Nominal(nb, args_b))
-                if na == nb && args_a.len() == args_b.len() =>
-            {
-                for (a, b) in args_a.iter().zip(args_b.iter()) {
-                    self.unify(a, b)?;
-                }
-                Ok(())
-            }
-            // ── FIXED: added field name `span:` ──
-            _ => Err(TypeError::Mismatch {
-                expected: format!("{t1}"),
-                found: format!("{t2}"),
-                span: ast::SourceSpan::new(0.into(), 0),
-                found_span: None,
-            }),
         }
     }
 
-    fn occurs(var: usize, ty: &Ty) -> bool {
-        match ty {
-            Ty::Var(v) => *v == var,
-            Ty::Fn(args, ret, _) => {
-                args.iter().any(|a| Self::occurs(var, a)) || Self::occurs(var, ret)
-            }
-            Ty::Array(t, _) | Ty::Ref(_, t) | Ty::Affine(t) => Self::occurs(var, t),
-            Ty::Tuple(ts) => ts.iter().any(|t| Self::occurs(var, t)),
-            Ty::Nominal(_, args) => args.iter().any(|a| Self::occurs(var, a)),
-            _ => false,
+    // ── scopes ──
+
+    fn bind(&mut self, name: &str, ty: Ty) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(name.to_string(), ty);
         }
     }
 
-    fn generalise(&self, ty: &Ty) -> Ty {
-        let free_vars = self.free_type_vars(ty);
-        if free_vars.is_empty() {
-            ty.clone()
+    fn lookup(&self, name: &str) -> Option<Ty> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+    }
+
+    // ── program ──
+
+    fn check_program(&mut self, program: &Program) {
+        for item in &program.items {
+            match item {
+                TopLevelItem::Fn(f) => self.declare(&f.name.name, f),
+                TopLevelItem::Agent(a) => {
+                    for m in &a.members {
+                        if let AgentMember::Method(f) = m {
+                            self.declare(&format!("{}::{}", a.name.name, f.name.name), f);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for item in &program.items {
+            match item {
+                TopLevelItem::Fn(f) => self.check_fn(f),
+                TopLevelItem::Agent(a) => {
+                    for m in &a.members {
+                        if let AgentMember::Method(f) = m {
+                            self.check_fn(f);
+                        }
+                    }
+                }
+                TopLevelItem::Expression(e) => {
+                    self.scopes = vec![HashMap::new()];
+                    self.ret = Ty::Dyn;
+                    self.ty(e);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn declare(&mut self, name: &str, f: &FnDecl) {
+        let params = f.params.iter().map(|p| from_annotation(&p.ty)).collect();
+        let ret = f.return_ty.as_ref().map_or(Ty::Unit, from_annotation);
+        self.sigs.insert(name.to_string(), Sig { params, ret });
+    }
+
+    fn check_fn(&mut self, f: &FnDecl) {
+        self.scopes = vec![HashMap::new()];
+        self.loops.clear();
+        self.ret = f.return_ty.as_ref().map_or(Ty::Unit, from_annotation);
+        for p in &f.params {
+            self.bind(&p.name.name, from_annotation(&p.ty));
+        }
+        if let Some(body) = &f.body {
+            let got = self.block(body);
+            self.expect(self.ret, got, f.span);
+        }
+    }
+
+    // ── blocks and statements ──
+
+    fn block(&mut self, b: &BlockExpr) -> Ty {
+        self.scopes.push(HashMap::new());
+        let mut diverges = false;
+        for s in &b.stmts {
+            diverges |= self.stmt(s);
+        }
+        let t = match &b.last {
+            Some(e) => self.ty(e),
+            None if diverges => Ty::Never,
+            None => Ty::Unit,
+        };
+        self.scopes.pop();
+        t
+    }
+
+    /// Returns true if the statement unconditionally diverges.
+    fn stmt(&mut self, s: &Stmt) -> bool {
+        match s {
+            Stmt::Let(l) => {
+                self.let_stmt(l);
+                false
+            }
+            Stmt::Expr(e) => self.ty(e) == Ty::Never,
+            Stmt::Return(r) => {
+                let t = match &r.expr {
+                    Some(e) => self.ty(e),
+                    None => Ty::Unit,
+                };
+                self.expect(self.ret, t, r.span);
+                true
+            }
+            Stmt::Break(b) => {
+                let t = match &b.expr {
+                    Some(e) => self.ty(e),
+                    None => Ty::Unit,
+                };
+                self.note_break(t, b.span);
+                true
+            }
+            Stmt::Continue(_) => true,
+            Stmt::Item(TopLevelItem::Expression(e)) => self.ty(e) == Ty::Never,
+            Stmt::Item(_) => false,
+        }
+    }
+
+    fn note_break(&mut self, t: Ty, span: SourceSpan) {
+        if let Some(slot) = self.loops.last().copied() {
+            let joined = match slot {
+                None => t,
+                Some(prev) => self.join(prev, t, span),
+            };
+            if let Some(last) = self.loops.last_mut() {
+                *last = Some(joined);
+            }
+        }
+    }
+
+    fn let_stmt(&mut self, l: &LetStmt) {
+        let init = self.ty(&l.init);
+        let ty = match &l.ty {
+            Some(ann) => {
+                let a = from_annotation(ann);
+                self.expect(a, init, l.span);
+                a
+            }
+            None => init,
+        };
+        if let PatternKind::Binding(id, None) = &l.pattern.kind {
+            self.bind(&id.name, ty);
         } else {
-            Ty::Scheme(free_vars.into_iter().collect(), Box::new(ty.clone()))
+            self.bind_dyn(&l.pattern);
         }
     }
 
-    fn free_type_vars(&self, ty: &Ty) -> HashSet<usize> {
-        let mut fv = HashSet::new();
-        self.collect_free_vars(ty, &mut fv);
-        fv
-    }
-
-    #[allow(clippy::collapsible_match)]
-    fn collect_free_vars(&self, ty: &Ty, fv: &mut HashSet<usize>) {
-        match ty {
-            Ty::Var(v) => {
-                if !self.substitution.contains_key(v) {
-                    fv.insert(*v);
+    fn bind_dyn(&mut self, pat: &Pattern) {
+        match &pat.kind {
+            PatternKind::Binding(id, sub) => {
+                self.bind(&id.name, Ty::Dyn);
+                if let Some(p) = sub {
+                    self.bind_dyn(p);
                 }
             }
-            Ty::Fn(args, ret, _) => {
-                for a in args {
-                    self.collect_free_vars(a, fv);
-                }
-                self.collect_free_vars(ret, fv);
+            PatternKind::Tuple(ps) | PatternKind::Or(ps) => {
+                ps.iter().for_each(|p| self.bind_dyn(p))
             }
-            Ty::Array(t, _) | Ty::Ref(_, t) | Ty::Affine(t) => self.collect_free_vars(t, fv),
-            Ty::Tuple(ts) => {
-                for t in ts {
-                    self.collect_free_vars(t, fv);
-                }
-            }
-            Ty::Nominal(_, args) => {
-                for a in args {
-                    self.collect_free_vars(a, fv);
-                }
-            }
+            PatternKind::Struct(_, fs) => fs.iter().for_each(|(_, p)| self.bind_dyn(p)),
+            PatternKind::EnumVariant(_, _, Some(ps)) => ps.iter().for_each(|p| self.bind_dyn(p)),
             _ => {}
         }
     }
 
-    #[allow(dead_code)]
-    fn instantiate(&mut self, scheme: &Ty) -> Ty {
-        match scheme {
-            Ty::Scheme(vars, body) => {
-                let mut subst = HashMap::new();
-                for v in vars {
-                    subst.insert(*v, self.fresh_var());
-                }
-                Self::instantiate_with(&subst, body)
-            }
-            other => other.clone(),
+    // ── expressions ──
+
+    fn lit(l: &Literal) -> Ty {
+        match l {
+            Literal::Int(..) | Literal::Char(_) => Ty::Int,
+            Literal::Float(_) => Ty::Float,
+            Literal::String(_) | Literal::RawString(_) => Ty::Str,
+            Literal::Bool(_) => Ty::Bool,
+            Literal::Null => Ty::Dyn,
         }
     }
 
-    #[allow(dead_code)]
-    fn instantiate_with(subst: &HashMap<usize, Ty>, ty: &Ty) -> Ty {
-        match ty {
-            Ty::Var(v) => subst.get(v).cloned().unwrap_or(ty.clone()),
-            Ty::Fn(args, ret, eff) => Ty::Fn(
-                args.iter()
-                    .map(|a| Self::instantiate_with(subst, a))
-                    .collect(),
-                Box::new(Self::instantiate_with(subst, ret)),
-                eff.clone(),
-            ),
-            Ty::Array(t, n) => Ty::Array(Box::new(Self::instantiate_with(subst, t)), *n),
-            Ty::Tuple(ts) => Ty::Tuple(
-                ts.iter()
-                    .map(|t| Self::instantiate_with(subst, t))
-                    .collect(),
-            ),
-            Ty::Ref(m, t) => Ty::Ref(*m, Box::new(Self::instantiate_with(subst, t))),
-            Ty::Affine(t) => Ty::Affine(Box::new(Self::instantiate_with(subst, t))),
-            Ty::Nominal(n, args) => Ty::Nominal(
-                n.clone(),
-                args.iter()
-                    .map(|a| Self::instantiate_with(subst, a))
-                    .collect(),
-            ),
-            Ty::Scheme(vars, t) => {
-                let mut subst = subst.clone();
-                for v in vars {
-                    subst.remove(v);
-                }
-                Ty::Scheme(vars.clone(), Box::new(Self::instantiate_with(&subst, t)))
+    fn numeric(&mut self, a: Ty, b: Ty, span: SourceSpan, allow_str: bool) -> Ty {
+        match (a, b) {
+            (Ty::Int, Ty::Int) => Ty::Int,
+            (Ty::Float, Ty::Float) => Ty::Float,
+            (Ty::Str, Ty::Str) if allow_str => Ty::Str,
+            (Ty::Dyn, _) | (_, Ty::Dyn) => Ty::Dyn,
+            (Ty::Never, x) | (x, Ty::Never) => x,
+            (x, y) => {
+                self.mismatch(x, y, span);
+                x
             }
-            other => other.clone(),
         }
     }
 
-    // ── Expression inference ──
+    fn ty(&mut self, e: &Expr) -> Ty {
+        let span = e.span;
+        match &e.kind {
+            ExprKind::Lit(l) => Self::lit(l),
+            ExprKind::Ident(id) => self.lookup(&id.name).unwrap_or(Ty::Dyn),
 
-    pub fn infer_expr(&mut self, expr: &ast::Expr) -> Result<(Ty, EffectSet), TypeError> {
-        match &expr.kind {
-            ast::ExprKind::Lit(ast::Literal::Int(_, _)) => {
-                Ok((Ty::Prim(PrimTy::I32), EffectSet::pure()))
-            }
-            ast::ExprKind::Lit(ast::Literal::Float(_)) => {
-                Ok((Ty::Prim(PrimTy::F32), EffectSet::pure()))
-            }
-            ast::ExprKind::Lit(ast::Literal::String(_))
-            | ast::ExprKind::Lit(ast::Literal::RawString(_)) => {
-                Ok((Ty::Prim(PrimTy::String), EffectSet::pure()))
-            }
-            ast::ExprKind::Lit(ast::Literal::Char(_)) => {
-                Ok((Ty::Prim(PrimTy::Char), EffectSet::pure()))
-            }
-            ast::ExprKind::Lit(ast::Literal::Bool(_)) => {
-                Ok((Ty::Prim(PrimTy::Bool), EffectSet::pure()))
-            }
-            ast::ExprKind::Lit(ast::Literal::Null) => Ok((Ty::Unknown, EffectSet::pure())),
-
-            ast::ExprKind::Binary(op, lhs, rhs) => {
-                let (t1, e1) = self.infer_expr(lhs)?;
-                let (t2, e2) = self.infer_expr(rhs)?;
-                use ast::BinaryOp::*;
+            ExprKind::Binary(op, l, r) => {
+                let (a, b) = (self.ty(l), self.ty(r));
                 match op {
-                    Add | Sub | Mul | Div | Rem => {
-                        self.unify(&t1, &t2)?;
-                        Ok((t1, e1.union(&e2)))
+                    BinaryOp::Add => self.numeric(a, b, span, true),
+                    BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                        self.numeric(a, b, span, false)
                     }
-                    Eq | NotEq | Lt | Gt | LtEq | GtEq => {
-                        Ok((Ty::Prim(PrimTy::Bool), e1.union(&e2)))
+                    BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr => {
+                        self.expect(Ty::Int, a, l.span);
+                        self.expect(Ty::Int, b, r.span);
+                        Ty::Int
                     }
-                    And | Or => Ok((Ty::Prim(PrimTy::Bool), e1.union(&e2))),
-                    _ => Ok((t1, e1.union(&e2))),
+                    BinaryOp::And | BinaryOp::Or => {
+                        self.expect(Ty::Bool, a, l.span);
+                        self.expect(Ty::Bool, b, r.span);
+                        Ty::Bool
+                    }
+                    BinaryOp::Eq | BinaryOp::NotEq => {
+                        self.join(a, b, span);
+                        Ty::Bool
+                    }
+                    BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
+                        if !matches!(a, Ty::Dyn | Ty::Never | Ty::Int | Ty::Float | Ty::Str) {
+                            self.mismatch(Ty::Int, a, l.span);
+                        }
+                        self.join(a, b, span);
+                        Ty::Bool
+                    }
                 }
             }
 
-            ast::ExprKind::Unary(op, e) => {
-                use ast::UnaryOp::*;
+            ExprKind::Unary(op, x) => {
+                let t = self.ty(x);
                 match op {
-                    Neg => {
-                        let (t, eff) = self.infer_expr(e)?;
-                        Ok((t, eff))
+                    UnaryOp::Neg => {
+                        if !matches!(t, Ty::Int | Ty::Float | Ty::Dyn | Ty::Never) {
+                            self.mismatch(Ty::Int, t, x.span);
+                        }
+                        t
                     }
-                    Not => {
-                        let (_, eff) = self.infer_expr(e)?;
-                        Ok((Ty::Prim(PrimTy::Bool), eff))
+                    UnaryOp::Not => {
+                        self.expect(Ty::Bool, t, x.span);
+                        Ty::Bool
+                    }
+                    UnaryOp::BitNot => {
+                        self.expect(Ty::Int, t, x.span);
+                        Ty::Int
+                    }
+                    _ => Ty::Dyn,
+                }
+            }
+
+            ExprKind::Call(callee, args) => {
+                let arg_tys: Vec<Ty> = args.iter().map(|a| self.ty(a)).collect();
+                let ExprKind::Ident(id) = &callee.kind else {
+                    return Ty::Dyn;
+                };
+                if id.name == "print" && self.lookup("print").is_none() {
+                    return Ty::Unit;
+                }
+                let Some(sig) = self.sigs.get(&id.name) else {
+                    return Ty::Dyn;
+                };
+                let (params, ret) = (sig.params.clone(), sig.ret);
+                for ((p, a), arg) in params.iter().zip(arg_tys).zip(args) {
+                    self.expect(*p, a, arg.span);
+                }
+                ret
+            }
+
+            ExprKind::Block(b) => self.block(b),
+            ExprKind::If(i) => self.if_expr(i),
+
+            ExprKind::Match(m) => {
+                let scrut = self.ty(&m.scrutinee);
+                let mut result = Ty::Never;
+                for arm in &m.arms {
+                    self.scopes.push(HashMap::new());
+                    match &arm.pattern.kind {
+                        PatternKind::Lit(l) => {
+                            let lt = Self::lit(l);
+                            self.expect(scrut, lt, arm.span);
+                        }
+                        PatternKind::Binding(id, None) => self.bind(&id.name, scrut),
+                        _ => self.bind_dyn(&arm.pattern),
+                    }
+                    if let Some(g) = &arm.guard {
+                        let gt = self.ty(g);
+                        self.expect(Ty::Bool, gt, g.span);
+                    }
+                    let bt = self.ty(&arm.body);
+                    self.scopes.pop();
+                    result = self.join(result, bt, arm.span);
+                }
+                result
+            }
+
+            ExprKind::Loop(l) => {
+                self.loops.push(None);
+                self.block(&l.body);
+                match self.loops.pop().flatten() {
+                    Some(t) => t,
+                    None => Ty::Never,
+                }
+            }
+            ExprKind::While(w) => {
+                let c = self.ty(&w.cond);
+                self.expect(Ty::Bool, c, w.cond.span);
+                self.loops.push(None);
+                self.block(&w.body);
+                self.loops.pop();
+                Ty::Unit
+            }
+            ExprKind::For(f) => {
+                if let ExprKind::Range(a, _, b) = &f.iter.kind {
+                    let (ta, tb) = (self.ty(a), self.ty(b));
+                    self.expect(Ty::Int, ta, a.span);
+                    self.expect(Ty::Int, tb, b.span);
+                }
+                self.scopes.push(HashMap::new());
+                if let PatternKind::Binding(id, None) = &f.pattern.kind {
+                    self.bind(&id.name, Ty::Int);
+                }
+                self.loops.push(None);
+                self.block(&f.body);
+                self.loops.pop();
+                self.scopes.pop();
+                Ty::Unit
+            }
+
+            ExprKind::Return(x) => {
+                let t = match x {
+                    Some(x) => self.ty(x),
+                    None => Ty::Unit,
+                };
+                self.expect(self.ret, t, span);
+                Ty::Never
+            }
+            ExprKind::Break(x) => {
+                let t = match x {
+                    Some(x) => self.ty(x),
+                    None => Ty::Unit,
+                };
+                self.note_break(t, span);
+                Ty::Never
+            }
+            ExprKind::Continue => Ty::Never,
+            ExprKind::Let(l) => {
+                self.let_stmt(l);
+                Ty::Unit
+            }
+
+            ExprKind::Assignment(target, op, rhs) => {
+                let tt = self.ty(target);
+                let rt = self.ty(rhs);
+                match op {
+                    AssignOp::Eq => self.expect(tt, rt, span),
+                    AssignOp::AndEq
+                    | AssignOp::OrEq
+                    | AssignOp::XorEq
+                    | AssignOp::ShlEq
+                    | AssignOp::ShrEq => {
+                        self.expect(Ty::Int, tt, target.span);
+                        self.expect(Ty::Int, rt, rhs.span);
+                    }
+                    AssignOp::PlusEq => {
+                        self.numeric(tt, rt, span, true);
                     }
                     _ => {
-                        let (t, eff) = self.infer_expr(e)?;
-                        Ok((t, eff))
+                        self.numeric(tt, rt, span, false);
                     }
                 }
+                Ty::Unit
             }
 
-            ast::ExprKind::Call(func, args) => {
-                let (fn_ty, fn_eff) = self.infer_expr(func)?;
-                let ret_ty = self.fresh_var();
-                let mut total_eff = fn_eff;
-                let arg_tys: Vec<Ty> = args.iter().map(|_| self.fresh_var()).collect();
-                let expected_fn_ty = Ty::Fn(arg_tys.clone(), Box::new(ret_ty.clone()), None);
-                self.unify(&fn_ty, &expected_fn_ty)?;
-                for (arg, expected) in args.iter().zip(arg_tys.iter()) {
-                    let (arg_ty, arg_eff) = self.infer_expr(arg)?;
-                    self.unify(&arg_ty, expected)?;
-                    total_eff = total_eff.union(&arg_eff);
+            ExprKind::Discharge(scrutinee, arms) => {
+                self.ty(scrutinee);
+                let mut result = Ty::Never;
+                for (_, body) in arms {
+                    let bt = self.block(body);
+                    result = self.join(result, bt, span);
                 }
-                Ok((self.apply_subst(&ret_ty), total_eff))
+                result
             }
-
-            ast::ExprKind::Block(b) => {
-                let mut eff = EffectSet::pure();
-                for stmt in &b.stmts {
-                    let s_eff = self.infer_stmt(stmt)?;
-                    eff = eff.union(&s_eff);
-                }
-                let result = if let Some(last) = &b.last {
-                    let (ty, e) = self.infer_expr(last)?;
-                    eff = eff.union(&e);
-                    ty
-                } else {
-                    Ty::Prim(PrimTy::Bool)
-                };
-                Ok((result, eff))
-            }
-
-            ast::ExprKind::If(i) => {
-                let (cond_ty, cond_eff) = self.infer_expr(&i.cond)?;
-                self.unify(&cond_ty, &Ty::Prim(PrimTy::Bool))?;
-                let (then_ty, then_eff) = self.infer_expr(&Box::new(ast::ExprNode {
-                    kind: ast::ExprKind::Block(i.then_branch.clone()),
-                    span: i.span,
-                }))?;
-                let (else_ty, else_eff) = if let Some(eb) = &i.else_branch {
-                    match &**eb {
-                        ast::ElseBranch::Block(b) => {
-                            let (t, e) = self.infer_expr(&Box::new(ast::ExprNode {
-                                kind: ast::ExprKind::Block(b.clone()),
-                                span: i.span,
-                            }))?;
-                            (t, e)
-                        }
-                        ast::ElseBranch::If(inner) => {
-                            let (t, e) = self.infer_expr(&Box::new(ast::ExprNode {
-                                kind: ast::ExprKind::If(*inner.clone()),
-                                span: i.span,
-                            }))?;
-                            (t, e)
-                        }
-                    }
-                } else {
-                    (Ty::Prim(PrimTy::Bool), EffectSet::pure())
-                };
-                self.unify(&then_ty, &else_ty)?;
-                let eff = cond_eff.union(&then_eff).union(&else_eff);
-                Ok((self.apply_subst(&then_ty), eff))
-            }
-
-            ast::ExprKind::Perform(op, args, _) => {
-                let mut eff = EffectSet::pure();
+            ExprKind::Perform(_, args, _) => {
                 for a in args {
-                    let (_, e) = self.infer_expr(a)?;
-                    eff = eff.union(&e);
+                    self.ty(a);
                 }
-                eff.effects.insert(Effect::Named(op.name.clone()));
-                if !self.inside_discharge {
-                    self.errors.push(TypeError::UndischargedEffect {
-                        effect: op.name.clone(),
-                        span: op.span,
-                    });
-                }
-                Ok((Ty::Prim(PrimTy::Bool), eff))
+                Ty::Dyn
             }
+            ExprKind::Ask(_, x)
+            | ExprKind::Confident(x, _)
+            | ExprKind::Think(_, x)
+            | ExprKind::Observe(x)
+            | ExprKind::Infer(x)
+            | ExprKind::Spawn(x) => {
+                self.ty(x);
+                Ty::Dyn
+            }
+            ExprKind::Memo(_, x) | ExprKind::Await(x) => self.ty(x),
 
-            ast::ExprKind::Discharge(scrutinee, thresholds) => {
-                let was_inside = self.inside_discharge;
-                self.inside_discharge = true;
-                let (ty, scrut_eff) = self.infer_expr(scrutinee)?;
-                let mut eff = scrut_eff;
-                for (_, body) in thresholds {
-                    let (_, body_eff) = self.infer_expr(&Box::new(ast::ExprNode {
-                        kind: ast::ExprKind::Block(body.clone()),
-                        span: expr.span,
-                    }))?;
-                    eff = eff.union(&body_eff);
-                }
-                self.inside_discharge = was_inside;
-                Ok((ty, eff))
-            }
-
-            ast::ExprKind::Spawn(e) => {
-                let (_, eff) = self.infer_expr(e)?;
-                let mut eff = eff;
-                eff.effects.insert(Effect::AgentSpawn);
-                Ok((Ty::Agent("spawned".into()), eff))
-            }
-
-            ast::ExprKind::Let(l) => {
-                let (init_ty, init_eff) = self.infer_expr(&l.init)?;
-                let _scheme = self.generalise(&init_ty);
-                Ok((Ty::Prim(PrimTy::Bool), init_eff))
-            }
-
-            ast::ExprKind::Return(Some(e)) => {
-                let (ty, eff) = self.infer_expr(e)?;
-                Ok((ty, eff))
-            }
-            ast::ExprKind::Return(None) => Ok((Ty::Prim(PrimTy::Bool), EffectSet::pure())),
-
-            _ => {
-                let ty = self.fresh_var();
-                Ok((ty, EffectSet::pure()))
-            }
+            // Forms the back end rejects anyway.
+            _ => Ty::Dyn,
         }
     }
 
-    fn infer_stmt(&mut self, stmt: &ast::Stmt) -> Result<EffectSet, TypeError> {
-        match stmt {
-            ast::Stmt::Let(l) => {
-                let (_, eff) = self.infer_expr(&l.init)?;
-                Ok(eff)
+    fn if_expr(&mut self, i: &IfExpr) -> Ty {
+        let c = self.ty(&i.cond);
+        self.expect(Ty::Bool, c, i.cond.span);
+        let then_t = self.block(&i.then_branch);
+        match i.else_branch.as_deref() {
+            None => Ty::Unit,
+            Some(ElseBranch::Block(b)) => {
+                let else_t = self.block(b);
+                self.join(then_t, else_t, i.cond.span)
             }
-            ast::Stmt::Expr(e) => {
-                let (_, eff) = self.infer_expr(e)?;
-                Ok(eff)
+            Some(ElseBranch::If(inner)) => {
+                let else_t = self.if_expr(inner);
+                self.join(then_t, else_t, i.cond.span)
             }
-            ast::Stmt::Return(r) => {
-                if let Some(e) = &r.expr {
-                    let (_, eff) = self.infer_expr(e)?;
-                    Ok(eff)
-                } else {
-                    Ok(EffectSet::pure())
-                }
-            }
-            _ => Ok(EffectSet::pure()),
         }
     }
 }
 
-impl Default for Inferencer {
-    fn default() -> Self {
-        Self::new()
+/// Type-check a resolved program; returns it unchanged if well-typed.
+pub fn infer_types(program: Program) -> Result<Program, TypeError> {
+    let mut c = Checker::new();
+    c.check_program(&program);
+    if c.errors.is_empty() {
+        Ok(program)
+    } else {
+        Err(c.errors.remove(0))
     }
-}
-
-/// Public entry point: run type inference on the resolved AST.
-pub fn infer_types(program: ast::Program) -> Result<ast::Program, TypeError> {
-    let _inferencer = Inferencer::new();
-    Ok(program)
 }

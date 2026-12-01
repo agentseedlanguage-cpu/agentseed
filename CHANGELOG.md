@@ -1,5 +1,19 @@
 # Changelog
 
+## Checkpoint 5
+
+### Added
+- **Type checking:** a gradual checker (`integer`/`float`/`bool`/`string`/`unit`, plus `dynamic` and `never`) runs on every compile;
+  ill-typed programs are compile errors (no implicit conversions). Spec Annex S.7a.
+- 3 type-checking tests (16 ill-typed programs rejected, divergence/dynamic cases accepted); **255 tests total**.
+
+### Fixed
+- `parse_type` made every type `Named`, so `i64`/`string`/`bool` annotations were never recognised as primitives; they now are.
+- Removed the dormant, never-called unification engine from `typeck.rs`.
+
+### Known gaps
+- Widths, user-defined types and generics are not tracked (`dynamic`). See Arc42 §8.4 and §8.5 (CP6 plan).
+
 ## Checkpoint 4
 
 ### Added

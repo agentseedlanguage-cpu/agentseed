@@ -235,3 +235,67 @@ fn unsupported_constructs_are_compile_errors_not_silent_nops() {
 fn break_outside_a_loop_is_a_compile_error() {
     assert!(compile_err("fn main() { break; }").contains("outside of a loop"));
 }
+
+// ── type checking (CP5) ──
+
+fn rejects(src: &str) {
+    let e = compile_err(src);
+    assert!(
+        e.contains("Mismatch"),
+        "expected a type mismatch for:\n{src}\ngot: {e}"
+    );
+}
+
+#[test]
+fn ill_typed_programs_are_rejected_at_compile_time() {
+    rejects(r#"fn main() -> i64 { 1 + "a" }"#);
+    rejects(r#"fn main() { let x: i64 = "s"; }"#);
+    rejects("fn main() { if 1 { } }");
+    rejects("fn main() { while 3 { } }");
+    rejects(r#"fn f() -> i64 { "x" }"#);
+    rejects("fn f(a: i64) -> i64 { a } fn main() -> i64 { f(true) }");
+    rejects(r#"fn main() -> i64 { if true { 1 } else { "a" } }"#);
+    rejects(r#"fn main() -> bool { 1 == "a" }"#);
+    rejects(r#"fn main() { let x = 1; x = "a"; }"#);
+    rejects("fn main() { let x = 1; x += 2.5; }");
+    rejects("fn main() -> i64 { 1 + 2.5 }");
+    rejects("fn main() -> bool { !5 }");
+    rejects("fn main() -> i64 { true && 1; 0 }");
+    rejects("fn main() { for i in 0..true { } }");
+    rejects(r#"fn main() -> i64 { match 1 { "a" => 1, _ => 2 } }"#);
+    rejects("fn main() -> i64 { return true; }");
+}
+
+#[test]
+fn well_typed_programs_with_divergence_and_dynamic_values_are_accepted() {
+    // `return` / `break` / `loop {}` have type Never and fit any context
+    assert_eq!(
+        int("fn f(c: bool) -> i64 { if c { return 1 } else { 2 } } fn main() -> i64 { f(true) + f(false) }"),
+        3
+    );
+    assert_eq!(
+        int("fn main() -> i64 { let i = 0; loop { i += 1; if i > 4 { break i; } } }"),
+        5
+    );
+    // dynamic values (effects, inference) are compatible with any type
+    let src = r#"fn main() -> i64 {
+        let r = discharge 1 with { confidence: 0.5, taint: 0.5 } { perform Effect::Probe(1) };
+        0
+    }"#;
+    assert_eq!(int(src), 0);
+    // unit-returning function used as a statement; if-without-else is unit
+    run("fn tick() { print(1) } fn main() { tick(); if true { tick() } }");
+    // string concatenation and comparison type-check
+    assert_eq!(
+        run(r#"fn main() -> bool { "a" + "b" == "ab" }"#).0,
+        Value::Bool(true)
+    );
+    // integers and floats do not mix, but each works alone
+    assert_eq!(run("fn main() -> f64 { 1.5 * 2.0 }").0, Value::F64(3.0));
+}
+
+#[test]
+fn the_type_error_names_expected_and_found() {
+    let e = compile_err(r#"fn main() -> i64 { 1 + "a" }"#);
+    assert!(e.contains("integer") && e.contains("string"), "got: {e}");
+}

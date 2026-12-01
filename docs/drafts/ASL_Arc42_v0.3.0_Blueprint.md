@@ -736,7 +736,7 @@ rather than miscompiled (extends ADR-024).
 | SessionHandle affine tracking memory overhead | Low | One handle table entry per spawned agent |
 | CoMem slows federation convergence | Low-Medium | Configurable threshold; can set to 1 for fast networks |
 
-### 8.3 Phase 0 Priority — status at CP4
+### 8.3 Phase 0 Priority — status at CP5
 
 | # | Item | Status |
 |---|------|--------|
@@ -746,17 +746,18 @@ rather than miscompiled (extends ADR-024).
 | 4 | Hanging stdin test | ✅ |
 | 5 | Broken scaffold crates | ✅ build, lint clean, in the workspace; manifests trimmed |
 | 6 | `clippy::unwrap_used` / blanket `allow`s | ✅ `seedc` has no blanket `allow` (CP4); remaining targeted `allow(dead_code)` are on the dormant type-inference engine and are commented |
-| 7 | Test baseline | ✅ 17 → **252** tests (CP4), incl. 23 end-to-end programs and a CLI smoke suite |
+| 7 | Test baseline | ✅ 17 → **255** tests (CP5), incl. 26 end-to-end programs and a CLI smoke suite |
 | 8 | Dead-module guard (ADR-017) | ✅ in CI |
 | 9 | Orphaned root `tests/` | ✅ replaced by `seedc-cli/tests/cli_smoke.rs` |
 | 10 | IR execution model (ADR-020) | ✅ register frames, string pool, real calls/recursion, `print` (CP4) |
 | 11 | `nameres` | ✅ two-pass, binds patterns, covers agent methods, builtins (CP4) |
+| 12 | Type checking | ✅ gradual checker for the supported subset, run on every compile (CP5); widths and user-defined types not yet tracked |
 
-### 8.4 Reality Register (CP4) — what is *not* real yet
+### 8.4 Reality Register (CP5) — what is *not* real yet
 
 | Claim in the drafts | Reality |
 |---|---|
-| "Hindley–Milner type inference" | `infer_types` returns its input unchanged; the engine exists but is dormant. **Nothing checks types**: `1 + "a"` fails at run time |
+| "Hindley–Milner type inference" | **Not HM.** A gradual checker (CP5): `Int`/`Float`/`Bool`/`Str`/`Unit` must agree, no implicit conversions; integer widths collapse to `Int`, floats to `Float`; structs/tuples/generics/effect types are `Dyn` (accept anything). No inference across function boundaries: parameters and returns come from annotations |
 | "multi-arm discharge" | rejected as `Unsupported` |
 | "`budget` / `requires` gates" | parsed, not lowered / not enforced |
 | "stratum gating, charter bounds (contractck)" | one rule only |
@@ -769,14 +770,14 @@ rather than miscompiled (extends ADR-024).
 | "debugger" | protocol skeleton |
 | "package manager" | resolver exists, unwired |
 
-Resolved at CP4 and removed from this table: stack-vs-SSA mismatch, stub `Call`, `String(0)` pooling,
+Resolved at CP5: `infer_types` was a no-op; `parse_type` made every type `Named` (so even `i64` annotations were unchecked, and `Type::Primitive` was never produced). Resolved at CP4: stack-vs-SSA mismatch, stub `Call`, `String(0)` pooling,
 `nameres` facade, silent mis-lowering of `if`/loops/assignment/bit operators/`match`.
 
 Rule: the drafts may keep their *target* text, but any release note, README or paper must
 quote this table, not the target text.
 
-### 8.5 CP5 plan (next code checkpoint, in order)
-1. Wire `infer_types` into `sema::check` (monomorphic first) so type errors are compile-time.
+### 8.5 CP6 plan (next code checkpoint, in order)
+1. Track integer/float widths and user-defined types in the checker; infer closure/generic types.
 2. Lower multi-arm `discharge` (branch on runtime confidence) and `budget:`.
 3. Enforce `requires cap::X` through `capability.rs`; call `taint.rs` from the executor.
 4. Data structures: tuples, arrays, structs; method calls and field access.

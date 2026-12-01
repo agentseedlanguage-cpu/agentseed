@@ -1661,7 +1661,7 @@ command = "seed test --conformance --level 6"
 
 ---
 
-## Annex S — Surface Syntax, Gate Semantics and Execution Model as Implemented (CP2–CP4)
+## Annex S — Surface Syntax, Gate Semantics, Execution Model and Type Checking as Implemented (CP2–CP5)
 
 > **Status:** describes what `seedc` / `seedvm` accept and enforce **today**. Where the
 > body of this draft and Annex S differ, Annex S is the implemented truth and the body
@@ -1770,10 +1770,21 @@ Tests: `inner_block_binding_shadows_and_does_not_leak`, `let_binding_is_visible_
   structs, closures, method calls, `.field`, pipelines, lifecycle blocks, ...) are **compile errors**, never silent no-ops.
   Tests: `seedvm/tests/programs.rs` (23 end-to-end programs).
 
-### S.8 Known gaps (as of CP4)
+### S.7a Type checking (CP5)
+Every program is type-checked after name resolution. Types: `integer`, `float`, `bool`, `string`, `unit`, plus `dynamic`
+(compatible with everything; the type of `perform`/`infer`/`think`/`ask`/`spawn` results and of annotations the checker does not
+model yet) and `never` (`return`, `break`, `continue`, `loop {}` without `break`). Rules: arithmetic needs two integers or two
+floats (`+` also two strings); bitwise operators and shifts need integers; `&&` `||` `!` need bools; `if`/`while` conditions are
+bool; `if`/`else` and `match` arms must agree (a `never` arm fits any); `let x: T = e` and assignments require `e : T`;
+call arguments and `return` values must match the declared parameter and return types (an omitted return type is `unit`);
+there are **no implicit conversions** (`1 + 2.5` is an error). Integer widths and float widths are not distinguished yet.
+Primitive annotations (`bool`, `u8`..`u64`, `i8`..`i64`, `f32`, `f64`, `char`, `string`) are parsed as primitive types.
+Tests: `ill_typed_programs_are_rejected_at_compile_time`, `well_typed_programs_with_divergence_and_dynamic_values_are_accepted`.
+
+### S.8 Known gaps (as of CP5)
 | Area | Today | Tracked by |
 |---|---|---|
-| Type checking | `typeck::infer_types` returns its input unchanged; type errors surface at run time | CP5 |
+| Type checking | gradual only: no width checking, user-defined types and generics are `dynamic`, no inference across calls | CP6 |
 | multi-arm `discharge` | rejected | CP5 |
 | `budget:` / `requires` | parsed, not enforced | CP5 |
 | data structures, methods, `self` | not supported (compile error) | CP5 |

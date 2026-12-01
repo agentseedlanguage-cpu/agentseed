@@ -1448,7 +1448,26 @@ impl<'a> Parser<'a> {
         match t.kind {
             TokenKind::Ident => {
                 let id = self.parse_ident()?;
-                Ok(Type::Named(id))
+                let primitive = match id.name.as_str() {
+                    "bool" => Some(PrimitiveType::Bool),
+                    "u8" => Some(PrimitiveType::U8),
+                    "u16" => Some(PrimitiveType::U16),
+                    "u32" => Some(PrimitiveType::U32),
+                    "u64" => Some(PrimitiveType::U64),
+                    "i8" => Some(PrimitiveType::I8),
+                    "i16" => Some(PrimitiveType::I16),
+                    "i32" => Some(PrimitiveType::I32),
+                    "i64" => Some(PrimitiveType::I64),
+                    "f32" => Some(PrimitiveType::F32),
+                    "f64" => Some(PrimitiveType::F64),
+                    "char" => Some(PrimitiveType::Char),
+                    "string" => Some(PrimitiveType::String),
+                    _ => None,
+                };
+                Ok(match primitive {
+                    Some(p) => Type::Primitive(p),
+                    None => Type::Named(id),
+                })
             }
             TokenKind::And => {
                 self.advance();
