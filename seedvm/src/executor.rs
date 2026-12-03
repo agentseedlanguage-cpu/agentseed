@@ -38,6 +38,9 @@ pub struct VM {
     pub output: Vec<String>,
     pub echo_stdout: bool,
     steps: u64,
+    /// Shared, immutable copy of the code so the dispatch loop can borrow
+    /// instructions without cloning them on every step.
+    code: Rc<seedc::ir::Module>,
     /// Pooled strings as shared values, built once.
     string_values: Vec<Rc<String>>,
 }
@@ -78,6 +81,21 @@ fn as_f64(n: &Num) -> f64 {
     }
 }
 
+/// Human-facing text for `print`: plain numbers (no `i64` suffix), raw strings.
+fn display_plain(v: &Value) -> String {
+    match v {
+        Value::String(s) => (**s).clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".into(),
+        Value::Unit => "()".into(),
+        other => match num(other) {
+            Some(Num::I(n)) => n.to_string(),
+            Some(Num::F(f)) => format!("{f:?}"),
+            None => format!("{other}"),
+        },
+    }
+}
+
 fn mismatch(expected: &str, a: &Value, b: &Value) -> VmError {
     VmError::TypeMismatch {
         expected: expected.into(),
@@ -88,6 +106,7 @@ fn mismatch(expected: &str, a: &Value, b: &Value) -> VmError {
 impl VM {
     pub fn new(module: seedc::ir::Module, seed: u64) -> Self {
         let string_values = module.strings.iter().map(|s| Rc::new(s.clone())).collect();
+        let code = Rc::new(module.clone());
         let state = VMState::new(module, seed);
         Self {
             state,
@@ -100,8 +119,17 @@ impl VM {
             output: Vec::new(),
             echo_stdout: true,
             steps: 0,
+            code,
             string_values,
         }
+    }
+
+    /// Give the program a capability (what `perform .. requires cap::X`
+    /// checks). Without a grant the effect fails with `MissingCapability`.
+    pub fn grant_capability(&mut self, id: impl Into<String>) {
+        self.state
+            .capabilities
+            .push(Value::Capability(id.into(), Vec::new()));
     }
 
     /// Run the entry function (`main`, else the first) to completion.
@@ -211,15 +239,13 @@ impl VM {
         };
         self.state.ip = (fi, bi, ii);
         self.state.current_func = fi;
-        let block = self
-            .state
-            .module
+        let code = Rc::clone(&self.code);
+        let block = code
             .functions
             .get(fi)
             .and_then(|f| f.blocks.get(bi))
             .ok_or_else(|| VmError::InvalidOperand(format!("no block {bi} in function {fi}")))?;
         if let Some(instr) = block.instrs.get(ii) {
-            let instr = instr.clone();
             if self.trace_execution {
                 eprintln!(
                     "[trace] fn={} blk={} instr={} op={:?}",
@@ -228,27 +254,26 @@ impl VM {
             }
             // Advance first so a `Call` resumes after itself.
             self.frame_mut()?.instr += 1;
-            self.execute_instr(&instr)
+            self.execute_instr(instr)
         } else {
-            let term = block.terminator.clone();
-            self.execute_terminator(term, result)
+            self.execute_terminator(&block.terminator, result)
         }
     }
 
-    fn execute_terminator(&mut self, term: Terminator, result: &mut Value) -> VmResult<()> {
+    fn execute_terminator(&mut self, term: &Terminator, result: &mut Value) -> VmResult<()> {
         match term {
             Terminator::Branch {
                 cond,
                 then_block,
                 else_block,
             } => {
-                let truthy = self.val(&cond)?.is_truthy();
-                self.jump(if truthy { then_block } else { else_block })
+                let truthy = self.val(cond)?.is_truthy();
+                self.jump(if truthy { *then_block } else { *else_block })
             }
-            Terminator::Jump(target) => self.jump(target),
+            Terminator::Jump(target) => self.jump(*target),
             Terminator::Return(v) => {
                 let value = match v {
-                    Some(op) => self.val(&op)?,
+                    Some(op) => self.val(op)?,
                     None => Value::Unit,
                 };
                 let popped = self.state.frames.pop();
@@ -544,10 +569,7 @@ impl VM {
             Opcode::Print => {
                 let mut parts = Vec::with_capacity(instr.operands.len());
                 for i in 0..instr.operands.len() {
-                    parts.push(match self.val_at(instr, i)? {
-                        Value::String(s) => (*s).clone(),
-                        other => format!("{other}"),
-                    });
+                    parts.push(display_plain(&self.val_at(instr, i)?));
                 }
                 let line = parts.join(" ");
                 if self.echo_stdout {
@@ -651,8 +673,24 @@ impl VM {
                     Some(op) => self.val(op)?,
                     None => Value::Unit,
                 };
+                // An explicit `budget: N` can only tighten the VM-wide budget.
+                let budget = match instr.operands.get(3) {
+                    Some(_) => {
+                        let n = self.val_at(instr, 3)?;
+                        let n =
+                            as_int(&n)
+                                .and_then(|n| u64::try_from(n).ok())
+                                .ok_or_else(|| {
+                                    VmError::InvalidOperand(
+                                        "budget must be a non-negative integer".into(),
+                                    )
+                                })?;
+                        n.min(self.budget_remaining)
+                    }
+                    None => self.budget_remaining,
+                };
                 let inner = if let Value::Computation(comp) = scrutinee {
-                    comp.check_thresholds(conf, taint, self.budget_remaining)?;
+                    comp.check_thresholds(conf, taint, budget)?;
                     let inner = comp.into_value();
                     self.state.provenance(
                         ProvenanceEventKind::DischargeExited,
@@ -725,6 +763,25 @@ impl VM {
                     format!("conf=[{:.2},{:.2}]", lo, hi),
                 );
                 Some(Value::F64(lo))
+            }
+
+            Opcode::ConfidenceGe => {
+                let t = self.f64_at(instr, 1)?;
+                let lo = match self.val_at(instr, 0)? {
+                    Value::Computation(c) => c.uncertainty_lo,
+                    _ => 1.0, // a plain value is certain
+                };
+                Some(Value::Bool(lo >= t))
+            }
+            Opcode::Uncertain => {
+                let v = self.val_at(instr, 0)?;
+                let (lo, hi) = (self.f64_at(instr, 1)?, self.f64_at(instr, 2)?);
+                if !(0.0..=1.0).contains(&lo) || !(0.0..=1.0).contains(&hi) || lo > hi {
+                    return Err(VmError::InvalidOperand(format!(
+                        "with_confidence: need 0 <= lo <= hi <= 1, got [{lo}, {hi}]"
+                    )));
+                }
+                Some(Value::Computation(Computation::uncertain(v, lo, hi)))
             }
 
             // ── heartbeat / dream ──

@@ -736,7 +736,7 @@ rather than miscompiled (extends ADR-024).
 | SessionHandle affine tracking memory overhead | Low | One handle table entry per spawned agent |
 | CoMem slows federation convergence | Low-Medium | Configurable threshold; can set to 1 for fast networks |
 
-### 8.3 Phase 0 Priority — status at CP5
+### 8.3 Phase 0 Priority — status at CP6
 
 | # | Item | Status |
 |---|------|--------|
@@ -746,20 +746,23 @@ rather than miscompiled (extends ADR-024).
 | 4 | Hanging stdin test | ✅ |
 | 5 | Broken scaffold crates | ✅ build, lint clean, in the workspace; manifests trimmed |
 | 6 | `clippy::unwrap_used` / blanket `allow`s | ✅ `seedc` has no blanket `allow` (CP4); remaining targeted `allow(dead_code)` are on the dormant type-inference engine and are commented |
-| 7 | Test baseline | ✅ 17 → **255** tests (CP5), incl. 26 end-to-end programs and a CLI smoke suite |
+| 7 | Test baseline | ✅ 17 → **266** tests (CP6), incl. 36 end-to-end programs and a CLI smoke suite |
 | 8 | Dead-module guard (ADR-017) | ✅ in CI |
 | 9 | Orphaned root `tests/` | ✅ replaced by `seedc-cli/tests/cli_smoke.rs` |
 | 10 | IR execution model (ADR-020) | ✅ register frames, string pool, real calls/recursion, `print` (CP4) |
 | 11 | `nameres` | ✅ two-pass, binds patterns, covers agent methods, builtins (CP4) |
+| 13 | Selecting `discharge` + `else` fallback, `budget: N` | ✅ lowered, verified, tested (CP6) |
+| 14 | `requires cap::X` | ◐ enforced at run time against host grants; static manifest available; tokens/attenuation (`capability.rs`) not wired |
 | 12 | Type checking | ✅ gradual checker for the supported subset, run on every compile (CP5); widths and user-defined types not yet tracked |
 
-### 8.4 Reality Register (CP5) — what is *not* real yet
+### 8.4 Reality Register (CP6) — what is *not* real yet
 
 | Claim in the drafts | Reality |
 |---|---|
 | "Hindley–Milner type inference" | **Not HM.** A gradual checker (CP5): `Int`/`Float`/`Bool`/`Str`/`Unit` must agree, no implicit conversions; integer widths collapse to `Int`, floats to `Float`; structs/tuples/generics/effect types are `Dyn` (accept anything). No inference across function boundaries: parameters and returns come from annotations |
-| "multi-arm discharge" | rejected as `Unsupported` |
-| "`budget` / `requires` gates" | parsed, not lowered / not enforced |
+| "`requires` capability gates" | a run-time check against capabilities the host grants; no token verification, attenuation or delegation; not tracked through types |
+| "`budget: remaining`" | uses the VM-wide budget; only numeric `budget: N` tightens it |
+| "`think` / `infer` / `observe` / `ask` / `confident` / `memo` / `await` / `route`" | exist in the AST but **no parse rule produces them**: unreachable from source. `with_confidence(v, lo, hi)` is the only way to create an uncertain value |
 | "stratum gating, charter bounds (contractck)" | one rule only |
 | "capability, taint, trace, bi-temporal, datalog" | tested libraries with no call site in the executor |
 | "tuples, arrays, structs, enums, closures, methods, `.field`, pipelines, `spawn`-body, signals, ontology, evolve/train" | not parsed or rejected as `Unsupported` at compile time |
@@ -776,13 +779,13 @@ Resolved at CP5: `infer_types` was a no-op; `parse_type` made every type `Named`
 Rule: the drafts may keep their *target* text, but any release note, README or paper must
 quote this table, not the target text.
 
-### 8.5 CP6 plan (next code checkpoint, in order)
-1. Track integer/float widths and user-defined types in the checker; infer closure/generic types.
-2. Lower multi-arm `discharge` (branch on runtime confidence) and `budget:`.
-3. Enforce `requires cap::X` through `capability.rs`; call `taint.rs` from the executor.
+### 8.5 CP7 plan (next code checkpoint, in order; informed by `docs/ASL_CP6_RESEARCH_NOTES.md`)
+1. Static capability sets per function (P6) and `seed check --caps`; wire `capability.rs` token verification into `CapCheck`; call `taint.rs` from the executor (P9).
+2. Track integer/float widths and user-defined types in the checker.
+3. Parse `infer` / `think` / `ask` / `confident` and give `infer<T>` a schema-typed result (P7).
 4. Data structures: tuples, arrays, structs; method calls and field access.
-5. Agent lifecycle blocks and `self`/state.
-6. `Rc<Module>` dispatch (no per-step clone); `.aslb` signatures.
+5. Agent lifecycle blocks and `self`/state; durable execution (P8).
+6. `.aslb` signatures.
 7. Audit the dormant modules (`uncertainty`, `tee`, `inference`, `orchestrator`).
 
 ---

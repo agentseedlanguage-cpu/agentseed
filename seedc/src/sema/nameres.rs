@@ -142,6 +142,11 @@ impl Resolver {
     pub fn resolve(mut self, program: Program) -> Result<Program, TypeError> {
         // Built-in functions.
         self.define_value("print", DefKind::Function, SourceSpan::new(0.into(), 0));
+        self.define_value(
+            "with_confidence",
+            DefKind::Function,
+            SourceSpan::new(0.into(), 0),
+        );
         for item in &program.items {
             self.declare_top_level(item);
         }

@@ -408,7 +408,13 @@ impl Lowerer {
 
             // ── agent constructs with a defined VM meaning ──
             ExprKind::Discharge(scrutinee, arms) => self.lower_discharge(scrutinee, arms, span),
-            ExprKind::Perform(effect, args, _requires) => {
+            ExprKind::Perform(effect, args, requires) => {
+                // `requires cap::X` is enforced at run time: a CapCheck guards the
+                // effect, and the set of such checks is the program's manifest.
+                if let Some(cap) = requires {
+                    let c = self.module.intern(cap);
+                    self.emit(Opcode::CapCheck, None, vec![Operand::String(c)]);
+                }
                 let name = self.module.intern(&effect.name);
                 let mut ops = vec![Operand::String(name)];
                 for a in args {
@@ -555,6 +561,24 @@ impl Lowerer {
             }
             self.emit(Opcode::Print, None, ops);
             return Operand::Null;
+        }
+        if id.name == "with_confidence"
+            && self.lookup("with_confidence").is_none()
+            && !self.fn_ids.contains_key("with_confidence")
+        {
+            if args.len() != 3 {
+                self.diag(
+                    "`with_confidence(value, lo, hi)` takes 3 arguments",
+                    Some(span),
+                );
+                return Operand::Null;
+            }
+            let mut ops = Vec::with_capacity(3);
+            for a in args {
+                let v = self.lower_expr(a);
+                ops.push(v);
+            }
+            return self.emit_val(Opcode::Uncertain, ops);
         }
         let Some(fid) = self.fn_ids.get(&id.name).copied() else {
             self.diag(format!("unresolved function `{}`", id.name), Some(id.span));
@@ -857,32 +881,122 @@ impl Lowerer {
         Operand::Var(res)
     }
 
+    /// Operands for a `Discharge`: `[scrutinee, min_confidence, max_taint, budget?]`.
+    fn discharge_operands(
+        &mut self,
+        val: Operand,
+        thr: &Threshold,
+        span: SourceSpan,
+    ) -> Vec<Operand> {
+        // Fail closed: an unstated threshold only ever tightens the gate.
+        let mut ops = vec![
+            val,
+            Operand::Float(thr.confidence.unwrap_or(1.0)),
+            Operand::Float(thr.max_taint.unwrap_or(0.0)),
+        ];
+        match thr.budget.as_deref() {
+            None | Some("remaining") => {}
+            Some(n) => match n.replace('_', "").parse::<i64>() {
+                Ok(n) if n >= 0 => ops.push(Operand::Int(n)),
+                _ => self.diag(
+                    format!("`budget: {n}` must be `remaining` or a non-negative integer"),
+                    Some(span),
+                ),
+            },
+        }
+        ops
+    }
+
+    /// `discharge e with {..} { body }` and a single arm are a **gate**: the
+    /// body runs inside a discharge scope, and a refused gate is an error.
+    /// Several arms **select**: the first arm whose confidence threshold holds
+    /// runs inside a discharge scope; an `else` arm is the fallback and runs
+    /// *without* authority to `perform` (the "escalate" outcome); with no
+    /// matching arm and no `else`, the program traps.
     fn lower_discharge(
         &mut self,
         scrutinee: &Expr,
         arms: &[(Threshold, BlockExpr)],
         span: SourceSpan,
     ) -> Operand {
-        if arms.len() != 1 {
-            return self.unsupported("`discharge` with several arms", span);
+        if arms.is_empty() {
+            return self.unsupported("`discharge` with no arms", span);
         }
         let val = self.lower_expr(scrutinee);
-        let (thr, body) = &arms[0];
-        // Fail closed: an unstated threshold only ever tightens the gate.
-        let conf = thr.confidence.unwrap_or(1.0);
-        let taint = thr.max_taint.unwrap_or(0.0);
-        self.emit(
-            Opcode::Discharge,
-            None,
-            vec![val, Operand::Float(conf), Operand::Float(taint)],
-        );
-        self.discharge_depth += 1;
-        let v = self.lower_block(body);
-        self.discharge_depth -= 1;
-        if !self.terminated {
-            self.emit(Opcode::DischargeEnd, None, vec![]);
+        if arms.len() == 1 && !arms[0].0.is_else {
+            let (thr, body) = &arms[0];
+            let ops = self.discharge_operands(val, thr, span);
+            self.emit(Opcode::Discharge, None, ops);
+            self.discharge_depth += 1;
+            let v = self.lower_block(body);
+            self.discharge_depth -= 1;
+            if !self.terminated {
+                self.emit(Opcode::DischargeEnd, None, vec![]);
+            }
+            return v;
         }
-        v
+        let scrut = self.new_reg();
+        self.store(scrut, val);
+        let res = self.new_reg();
+        let merge = self.new_block();
+        let mut has_else = false;
+        for (i, (thr, body)) in arms.iter().enumerate() {
+            if has_else {
+                self.diag(
+                    "an `else` arm must be the last arm of a `discharge`",
+                    Some(span),
+                );
+                break;
+            }
+            if thr.is_else {
+                has_else = true;
+                if i == 0 {
+                    self.diag(
+                        "a `discharge` needs at least one non-`else` arm",
+                        Some(span),
+                    );
+                }
+                let v = self.lower_block(body);
+                self.store(res, v);
+                self.terminate(Terminator::Jump(merge));
+                continue;
+            }
+            let (then_b, next_b) = (self.new_block(), self.new_block());
+            let cond = match thr.confidence {
+                Some(c) => {
+                    let s = self.emit_val(Opcode::LoadLocal, vec![Operand::Var(scrut)]);
+                    self.emit_val(Opcode::ConfidenceGe, vec![s, Operand::Float(c)])
+                }
+                None => Operand::Bool(true),
+            };
+            self.terminate(Terminator::Branch {
+                cond,
+                then_block: then_b,
+                else_block: next_b,
+            });
+            self.switch_to(then_b);
+            let s = self.emit_val(Opcode::LoadLocal, vec![Operand::Var(scrut)]);
+            let ops = self.discharge_operands(s, thr, span);
+            self.emit(Opcode::Discharge, None, ops);
+            self.discharge_depth += 1;
+            let v = self.lower_block(body);
+            self.discharge_depth -= 1;
+            if !self.terminated {
+                self.emit(Opcode::DischargeEnd, None, vec![]);
+            }
+            self.store(res, v);
+            self.terminate(Terminator::Jump(merge));
+            self.switch_to(next_b);
+        }
+        if !has_else {
+            let msg = self
+                .module
+                .intern("no `discharge` arm matched and there is no `else` arm");
+            self.emit(Opcode::Trap, None, vec![Operand::String(msg)]);
+            self.terminate(Terminator::Halt);
+        }
+        self.switch_to(merge);
+        Operand::Var(res)
     }
 
     fn convert_type(&self, ty: &crate::ast::Type) -> IrType {

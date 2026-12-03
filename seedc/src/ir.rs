@@ -107,6 +107,10 @@ pub enum Opcode {
     BitXor,
     Shl,
     Shr,
+    /// `dest = (confidence lower bound of operands[0]) >= operands[1]`.
+    ConfidenceGe,
+    /// `with_confidence(value, lo, hi)` built-in: wraps a value in a confidence interval.
+    Uncertain,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +244,28 @@ impl Module {
     /// Look up a pooled string.
     pub fn string(&self, idx: usize) -> Option<&str> {
         self.strings.get(idx).map(String::as_str)
+    }
+
+    /// Every capability the program may ask for, sorted and deduplicated.
+    ///
+    /// A static manifest: derived from the `CapCheck` instructions that
+    /// `perform .. requires cap::X` lowers to, so a host can see (and grant or
+    /// refuse) what a program needs *before* running it.
+    pub fn required_capabilities(&self) -> Vec<String> {
+        let mut caps: Vec<String> = self
+            .functions
+            .iter()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| b.instrs.iter())
+            .filter(|i| i.opcode == Opcode::CapCheck)
+            .filter_map(|i| match i.operands.first() {
+                Some(Operand::String(idx)) => self.strings.get(*idx).cloned(),
+                _ => None,
+            })
+            .collect();
+        caps.sort();
+        caps.dedup();
+        caps
     }
 
     /// Find a function by name.

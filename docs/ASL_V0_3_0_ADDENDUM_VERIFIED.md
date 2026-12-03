@@ -216,8 +216,19 @@ Findings, all reproducible; fixes marked ✅ are in this patch.
 36. ✅ **No type checking at all:** `infer_types` returned its input unchanged. Replaced by a working gradual checker (CP5; spec Annex S.7a).
 37. ✅ **`parse_type` produced `Type::Named` for everything**, including `i64` and `string`, so `Type::Primitive` was never produced and every
     annotation was unchecked (also: lowering's return-type conversion always yielded `Unknown`). Primitive names are now recognised.
+38. ✅ **Multi-arm `discharge` was rejected (CP3) and then unimplemented**; now lowered with *select* semantics (first arm whose
+    lower-bound confidence holds; `else` = fallback without authority; no match = trap), enforced statically by `effectck` and the
+    verifier. This is the Progent-style "fallback when blocked" (see `docs/ASL_CP6_RESEARCH_NOTES.md`).
+39. ✅ **`requires cap::X` was parsed and dropped.** It now lowers to `CapCheck`; the host grants capabilities
+    (`seed run --grant`); `Module::required_capabilities()` is a static manifest.
+40. ✅ **`budget` was parsed and ignored**; numeric budgets are lowered and can only tighten the VM budget; invalid text is a compile error.
+41. ✅ **`print` showed `42i64`** (debug-style display); now plain values.
+42. ✅ **`uncertain` is a reserved keyword** (cannot be a function name); the builtin is `with_confidence`.
+43. ☐ **Unreachable AST:** `Think`, `Infer`, `Observe`, `Ask`, `Confident`, `Memo`, `Await`, `Route` are never constructed by the parser
+    (verified by grep), so source programs cannot use them; lowering and VM code for them is untested from source.
+44. ✅ VM dispatch no longer clones each instruction per step (shared `Rc` copy of the code). `fib(27)` runs in about 0.4 s in a release build.
 
-Test counts (this branch, CP5): **255** (seedc 31 lib + 14 front-end · seedvm 163 lib + 26 end-to-end · seedc-cli 7 unit + 8 smoke · seeddbg 4 · seedfmt 2), from a baseline of 17
+Test counts (this branch, CP6): **266** (seedc 31 lib + 14 front-end · seedvm 163 lib + 36 end-to-end · seedc-cli 7 unit + 9 smoke · seeddbg 4 · seedfmt 2), from a baseline of 17
 (one of which hung). `protocols/*` previously had **0** tests; `a2a.rs` now has 11 and `mcp.rs` 7.
 
 ---

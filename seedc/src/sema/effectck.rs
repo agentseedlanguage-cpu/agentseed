@@ -36,22 +36,13 @@ impl EffectChecker {
                 effects
             }
             ExprKind::Discharge(scrutinee, thresholds) => {
-                // Fail closed (ADR-024): arm-form discharge with several arms
-                // needs branching on the runtime confidence, which lowering
-                // does not implement yet. Refuse it instead of miscompiling
-                // (it would otherwise run every arm).
-                if thresholds.len() > 1 {
-                    self.errors.push(TypeError::Unsupported {
-                        message: "multi-arm `discharge` is not supported yet; use the \
-                                  `discharge e with { confidence: .., taint: .. } { .. }` form"
-                            .into(),
-                        span: expr.span,
-                    });
-                }
                 self.check_expr(scrutinee);
                 let prev = self.inside_discharge;
-                self.inside_discharge = true;
-                for (_, body) in thresholds {
+                let selecting = thresholds.len() > 1;
+                for (thr, body) in thresholds {
+                    // The `else` arm of a selecting discharge is the fallback
+                    // ("escalate") path: it runs *without* authority to perform.
+                    self.inside_discharge = !(selecting && thr.is_else);
                     self.check_expr(&Box::new(ExprNode {
                         kind: ExprKind::Block(body.clone()),
                         span: expr.span,

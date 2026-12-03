@@ -106,3 +106,18 @@ fn check_rejects_unresolved_names() {
     let o = seed(&["check", f.to_str().expect("utf8 path")]);
     assert!(!o.status.success());
 }
+
+#[test]
+fn requires_needs_a_grant_on_the_command_line() {
+    let denied = seed(&["run", "examples/agent.seed"]);
+    assert!(
+        !denied.status.success(),
+        "effect needing cap::network_read must be refused"
+    );
+    let granted = seed(&["run", "examples/agent.seed", "--grant", "cap::network_read"]);
+    assert!(
+        granted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&granted.stderr)
+    );
+}

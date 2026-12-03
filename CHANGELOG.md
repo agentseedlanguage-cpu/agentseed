@@ -1,5 +1,23 @@
 # Changelog
 
+## Checkpoint 6
+
+### Added
+- **Selecting `discharge`:** several arms choose the first whose lower-bound confidence holds; `else` is the fallback and has no authority to
+  `perform` (checked by `effectck` and the verifier); no match traps. Opcodes `ConfidenceGe`, `Uncertain`.
+- **`requires cap::X` enforced:** `CapCheck` at run time, `seed run --grant CAP`, `VM::grant_capability`, static manifest `Module::required_capabilities()`.
+- `budget: N` lowered; `with_confidence(value, lo, hi)` builtin.
+- `docs/ASL_CP6_RESEARCH_NOTES.md`: frontier and competitive round (Scala capture checking, Turn, ELBA, Progent, PCAS, PACE).
+- 11 new tests; **266 total**.
+
+### Fixed
+- `print` printed `42i64`; now plain.
+- VM dispatch no longer clones every instruction.
+- Removed unused `tracing` dependency from seeddbg.
+
+### Known gaps
+- `think`/`infer`/`ask`/`confident` are not parseable; `requires` has no token verification or static tracking. See Arc42 §8.4, §8.5 (CP7 plan).
+
 ## Checkpoint 5
 
 ### Added

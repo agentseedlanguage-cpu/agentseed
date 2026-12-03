@@ -1661,7 +1661,7 @@ command = "seed test --conformance --level 6"
 
 ---
 
-## Annex S — Surface Syntax, Gate Semantics, Execution Model and Type Checking as Implemented (CP2–CP5)
+## Annex S — Surface Syntax, Gate Semantics, Execution Model and Type Checking as Implemented (CP2–CP6)
 
 > **Status:** describes what `seedc` / `seedvm` accept and enforce **today**. Where the
 > body of this draft and Annex S differ, Annex S is the implemented truth and the body
@@ -1726,12 +1726,18 @@ arm            ::= ( expr | "else" ) "=>" block
 * **Scope.** A successful `Discharge` opens a scope (depth + 1) and the compiler emits
   `DischargeEnd` after the body (depth − 1). `perform` is legal only at depth > 0.
   (`test_perform_after_discharge_end_fails`.)
-* **Arm form.** Arms and their numeric thresholds are parsed and kept in the AST. A
-  discharge with **more than one arm is rejected** by `effectck` as `Unsupported`,
-  because lowering cannot yet branch on runtime confidence; silently running every arm
-  would be a miscompile. (`multi_arm_discharge_is_rejected_not_miscompiled`.)
-* **`budget`.** Parsed and retained as written; **not yet lowered** — the VM enforces
-  its own global budget. *Known gap.*
+* **Gate vs select (CP6).** `discharge e with {..} { body }` and an arm-form `discharge` with a **single** arm are a *gate*:
+  the body runs inside a discharge scope and a refused gate is an error. An arm-form `discharge` with **several** arms
+  *selects*: the first arm whose `confidence >= c` holds (tested against the lower bound) runs inside a discharge scope;
+  an `else` arm is the fallback ("escalate") and runs **without** authority to `perform` (rejected by `effectck` and by the IR
+  verifier if it does); with no matching arm and no `else`, execution traps. An `else` arm must be last. The value of the
+  expression is the value of the arm that ran; arm types must agree.
+  Tests: `a_selecting_discharge_picks_the_first_arm_whose_confidence_holds`, `with_no_matching_arm_and_no_else_the_program_traps`,
+  `an_else_arm_that_performs_is_rejected_at_compile_time`, `a_single_arm_is_a_gate_and_a_refused_gate_is_an_error`.
+* **`budget`.** `budget: N` (a non-negative integer) is compiled into the `Discharge` and can only *tighten* the VM-wide budget;
+  `budget: remaining` uses the VM-wide budget; anything else is a compile error. (`budget_is_parsed_lowered_and_validated`.)
+* **Built-in `with_confidence(value, lo, hi)`** wraps a value in a confidence interval (`0 <= lo <= hi <= 1`). It is the only way to
+  create an uncertain value from source until `infer`/`think`/`ask` are parsed. (`uncertain` is a reserved keyword, hence the name.)
 
 ### S.5 `perform`
 ```
@@ -1740,8 +1746,10 @@ perform_expr ::= "perform" path "(" [ args ] ")" [ "requires" path ]      -- pat
 ```
 `perform` outside a `discharge` is a compile-time `UndischargedEffect` error in
 **every** function body — free functions, agent methods and `impl` methods.
-The `requires` path is retained in the AST; **it is not enforced yet** (needs the
-capability module wired in, CP3 milestone). Tests:
+`requires cap::X` lowers to a `CapCheck` guarding the effect. At run time the effect is refused (`MissingCapability`) unless the
+host granted `cap::X` (`seed run --grant cap::X`, `VM::grant_capability`). The set of such capabilities is a static manifest
+(`Module::required_capabilities`). Token verification and attenuation (`capability.rs`) are not wired in yet. Tests:
+`requires_is_enforced_at_run_time`, `a_different_capability_does_not_satisfy_requires`, `the_capability_manifest_is_static_and_sorted`. Tests:
 `perform_outside_discharge_in_agent_method_is_rejected`,
 `perform_inside_discharge_in_agent_method_is_accepted`, `perform_path_form_records_capability`.
 
@@ -1781,12 +1789,12 @@ there are **no implicit conversions** (`1 + 2.5` is an error). Integer widths an
 Primitive annotations (`bool`, `u8`..`u64`, `i8`..`i64`, `f32`, `f64`, `char`, `string`) are parsed as primitive types.
 Tests: `ill_typed_programs_are_rejected_at_compile_time`, `well_typed_programs_with_divergence_and_dynamic_values_are_accepted`.
 
-### S.8 Known gaps (as of CP5)
+### S.8 Known gaps (as of CP6)
 | Area | Today | Tracked by |
 |---|---|---|
-| Type checking | gradual only: no width checking, user-defined types and generics are `dynamic`, no inference across calls | CP6 |
-| multi-arm `discharge` | rejected | CP5 |
-| `budget:` / `requires` | parsed, not enforced | CP5 |
+| Type checking | gradual only: no width checking, user-defined types and generics are `dynamic`, no inference across calls | CP7 |
+| `requires` | run-time grant check only; no static capability tracking, no token verification | CP7 |
+| `think`/`infer`/`ask`/`confident`/`memo`/`await`/`route` | in the AST, not parseable | CP7 |
 | data structures, methods, `self` | not supported (compile error) | CP5 |
 | `infer`/`think`/`ask` | placeholder VM behaviour | CP5+ |
 | `.aslb` signatures | checksum only | CP5 |

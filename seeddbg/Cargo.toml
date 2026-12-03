@@ -10,5 +10,4 @@ name = "seeddbg"
 path = "src/main.rs"
 
 [dependencies]
-tracing = { workspace = true }
 serde_json = { workspace = true }

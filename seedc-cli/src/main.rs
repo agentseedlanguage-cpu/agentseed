@@ -128,6 +128,11 @@ struct RunArgs {
     #[arg(short, long, default_value = "0")]
     seed: u64,
 
+    /// Grant a capability to the program (repeatable), e.g. `--grant cap::network_read`.
+    /// Effects declared `requires cap::X` fail unless X is granted.
+    #[arg(long = "grant", value_name = "CAP")]
+    grants: Vec<String>,
+
     /// Arguments to pass to the running agent
     #[arg(last = true)]
     agent_args: Vec<String>,
@@ -281,7 +286,7 @@ fn cmd_run(args: RunArgs) -> miette::Result<()> {
         .wrap_err_with(|| format!("failed to compile `{}`", args.source.display()))?;
 
     // Execute directly via the VM library — no subprocess.
-    let state = seedvm::run_bytes(&binary, args.seed)
+    let state = seedvm::run_bytes_with(&binary, args.seed, &args.grants)
         .wrap_err_with(|| format!("VM execution failed for `{}`", args.source.display()))?;
 
     if !cli_is_quiet() {

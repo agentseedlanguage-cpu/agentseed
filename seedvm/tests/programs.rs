@@ -152,9 +152,8 @@ fn non_exhaustive_match_traps() {
 
 #[test]
 fn print_formats_each_value() {
-    let (_, out) = run(r#"fn main() { print("n =", 42); print(1 + 2) }"#);
-    assert_eq!(out.len(), 2);
-    assert!(out[0].starts_with("n = 4"));
+    let (_, out) = run(r#"fn main() { print("n =", 42); print(1 + 2); print(2.5, true) }"#);
+    assert_eq!(out, vec!["n = 42", "3", "2.5 true"]);
 }
 
 #[test]
@@ -298,4 +297,142 @@ fn well_typed_programs_with_divergence_and_dynamic_values_are_accepted() {
 fn the_type_error_names_expected_and_found() {
     let e = compile_err(r#"fn main() -> i64 { 1 + "a" }"#);
     assert!(e.contains("integer") && e.contains("string"), "got: {e}");
+}
+
+// ── CP6: selecting discharge, budgets, capabilities ──
+
+const PICK: &str = r#"
+fn pick(lo: f64) -> i64 {
+    let r = with_confidence(1, lo, 0.99);
+    discharge r {
+        confidence >= 0.9 => { perform Effect::Act(1); 1 }
+        confidence >= 0.5 => { perform Effect::Careful(1); 2 }
+        else => { 3 }
+    }
+}
+"#;
+
+#[test]
+fn a_selecting_discharge_picks_the_first_arm_whose_confidence_holds() {
+    let src =
+        format!("{PICK} fn main() -> i64 {{ pick(0.95) * 100 + pick(0.6) * 10 + pick(0.2) }}");
+    let mut vm = VM::new(build(&src), 7);
+    vm.echo_stdout = false;
+    assert_eq!(vm.run_main().expect("runs"), Value::I64(123));
+    // the fallback arm ran without performing anything
+    assert_eq!(
+        vm.state.effects,
+        vec!["Effect::Act".to_string(), "Effect::Careful".to_string()]
+    );
+}
+
+#[test]
+fn with_no_matching_arm_and_no_else_the_program_traps() {
+    let src = r#"fn main() -> i64 {
+        discharge with_confidence(1, 0.2, 0.9) {
+            confidence >= 0.9 => { 1 }
+            confidence >= 0.8 => { 2 }
+        }
+    }"#;
+    assert!(matches!(run_err(src), VmError::Trap(m) if m.contains("no `discharge` arm")));
+}
+
+#[test]
+fn a_single_arm_is_a_gate_and_a_refused_gate_is_an_error() {
+    let src = r#"fn main() -> i64 {
+        discharge with_confidence(1, 0.2, 0.9) with { confidence: 0.9, taint: 0.5 } { 1 }
+    }"#;
+    assert!(matches!(run_err(src), VmError::LowConfidence { .. }));
+    let ok = r#"fn main() -> i64 {
+        discharge with_confidence(1, 0.95, 0.99) with { confidence: 0.9, taint: 0.5 } { 7 }
+    }"#;
+    assert_eq!(int(ok), 7);
+}
+
+#[test]
+fn the_gate_uses_the_lower_bound_not_the_upper_bound() {
+    // upper bound 0.99 would pass 0.9; the lower bound 0.2 must not
+    let src = r#"fn main() -> i64 {
+        discharge with_confidence(1, 0.2, 0.99) with { confidence: 0.9, taint: 0.5 } { 1 }
+    }"#;
+    assert!(matches!(run_err(src), VmError::LowConfidence { .. }));
+}
+
+#[test]
+fn budget_is_parsed_lowered_and_validated() {
+    let ok = |b: &str| {
+        format!(
+            "fn main() -> i64 {{ discharge with_confidence(1, 0.9, 0.99) with {{ confidence: 0.5, taint: 0.5, budget: {b} }} {{ 4 }} }}"
+        )
+    };
+    assert_eq!(int(&ok("remaining")), 4);
+    assert_eq!(int(&ok("1000")), 4);
+    assert!(compile_err(&ok("lots")).contains("budget"));
+}
+
+#[test]
+fn an_invalid_uncertain_interval_is_an_error() {
+    assert!(matches!(
+        run_err("fn main() -> i64 { let r = with_confidence(1, 0.9, 0.1); 0 }"),
+        VmError::InvalidOperand(_)
+    ));
+}
+
+const NET: &str = r#"fn main() {
+    discharge 1 with { confidence: 0.5, taint: 0.5 } {
+        perform Effect::Fetch(1) requires cap::network_read
+    }
+}"#;
+
+#[test]
+fn requires_is_enforced_at_run_time() {
+    // no grant: the effect is refused before it runs
+    let mut vm = VM::new(build(NET), 7);
+    vm.echo_stdout = false;
+    assert!(
+        matches!(vm.run_main(), Err(VmError::MissingCapability(c)) if c == "cap::network_read")
+    );
+    assert!(vm.state.effects.is_empty(), "the effect must not have run");
+    // granted: it runs
+    let mut vm = VM::new(build(NET), 7);
+    vm.echo_stdout = false;
+    vm.grant_capability("cap::network_read");
+    vm.run_main().expect("runs with the grant");
+    assert_eq!(vm.state.effects, vec!["Effect::Fetch".to_string()]);
+}
+
+#[test]
+fn a_different_capability_does_not_satisfy_requires() {
+    let mut vm = VM::new(build(NET), 7);
+    vm.echo_stdout = false;
+    vm.grant_capability("cap::network_write");
+    assert!(matches!(vm.run_main(), Err(VmError::MissingCapability(_))));
+}
+
+#[test]
+fn the_capability_manifest_is_static_and_sorted() {
+    let src = r#"fn a() { discharge 1 with { confidence: 0.5, taint: 0.5 } {
+            perform Effect::X(1) requires cap::zeta;
+            perform Effect::Y(1) requires cap::alpha;
+            perform Effect::Z(1) requires cap::alpha
+        } }
+        fn main() { a() }"#;
+    assert_eq!(
+        build(src).required_capabilities(),
+        vec!["cap::alpha", "cap::zeta"]
+    );
+    assert!(build("fn main() { print(1) }")
+        .required_capabilities()
+        .is_empty());
+}
+
+#[test]
+fn an_else_arm_that_performs_is_rejected_at_compile_time() {
+    let src = r#"fn main() -> i64 {
+        discharge with_confidence(1, 0.9, 0.99) {
+            confidence >= 0.5 => { 1 }
+            else => { perform Effect::X(1); 2 }
+        }
+    }"#;
+    assert!(compile_err(src).contains("UndischargedEffect"));
 }

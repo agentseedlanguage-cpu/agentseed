@@ -172,14 +172,21 @@ fn let_binding_is_visible_after_declaration() {
 // ── Fail-closed gates ─────────────────────────────────────────────────
 
 #[test]
-fn multi_arm_discharge_is_rejected_not_miscompiled() {
-    let src = r#"agent A { fn go(x: i32) -> i32 {
-        discharge x { confidence >= 0.9 => { 1 } else => { 2 } }
-        0
+fn multi_arm_discharge_compiles_and_the_else_arm_has_no_authority() {
+    let ok = r#"agent A { fn go(x: i64) -> i64 {
+        discharge x { confidence >= 0.9 => { perform Effect::Act(1); 1 } else => { 2 } }
     } }"#;
-    let p = parse_src(src).unwrap();
-    let err = sema::check(p).expect_err("multi-arm discharge must be refused");
-    assert!(matches!(err, sema::TypeError::Unsupported { .. }));
+    sema::check(parse_src(ok).unwrap()).expect("selecting discharge is accepted");
+    let bad = r#"agent A { fn go(x: i64) -> i64 {
+        discharge x { confidence >= 0.9 => { 1 } else => { perform Effect::Act(1); 2 } }
+    } }"#;
+    assert!(
+        matches!(
+            sema::check(parse_src(bad).unwrap()),
+            Err(sema::TypeError::UndischargedEffect { .. })
+        ),
+        "perform in the fallback arm must be rejected"
+    );
 }
 
 #[test]
